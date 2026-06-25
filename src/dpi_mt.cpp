@@ -185,13 +185,147 @@ struct Stats {
     }
 };
 
+// // =============================================================================
+// // Fast Path Processor (one per FP thread)
+// // =============================================================================
+// class FastPath {
+// public:
+//     FastPath(int id, Rules* rules, Stats* stats, TSQueue<Packet>* output_queue)
+//         : id_(id), rules_(rules), stats_(stats), output_queue_(output_queue) {}
+    
+//     void start() {
+//         running_ = true;
+//         thread_ = std::thread(&FastPath::run, this);
+//     }
+    
+//     void stop() {
+//         running_ = false;
+//         input_queue_.shutdown();
+//         if (thread_.joinable()) thread_.join();
+//     }
+    
+//     TSQueue<Packet>& queue() { return input_queue_; }
+    
+//     uint64_t processed() const { return processed_; }
+
+// private:
+//     int id_;
+//     Rules* rules_;
+//     Stats* stats_;
+//     TSQueue<Packet>* output_queue_;
+//     TSQueue<Packet> input_queue_;
+//     std::unordered_map<FiveTuple, FlowEntry, FiveTupleHash> flows_;
+    
+//     std::atomic<bool> running_{false};
+//     std::thread thread_;
+//     std::atomic<uint64_t> processed_{0};
+    
+//     void run() {
+//         while (running_) {
+//             auto pkt_opt = input_queue_.pop(100);
+//             if (!pkt_opt) continue;
+            
+//             processed_++;
+//             Packet& pkt = *pkt_opt;
+            
+//             // Get or create flow
+//             FlowEntry& flow = flows_[pkt.tuple];
+//             if (flow.packets == 0) {
+//                 flow.tuple = pkt.tuple;
+//             }
+//             flow.packets++;
+//             flow.bytes += pkt.data.size();
+            
+//             // Try to classify if not done yet
+//             if (!flow.classified) {
+//                 classifyFlow(pkt, flow);
+//             }
+            
+//             // Check blocking
+//             if (!flow.blocked) {
+//                 flow.blocked = rules_->isBlocked(pkt.tuple.src_ip, flow.app_type, flow.sni);
+//             }
+            
+//             // Record stats
+//             stats_->recordApp(flow.app_type, flow.sni);
+            
+//             // Forward or drop
+//             if (flow.blocked) {
+//                 stats_->dropped++;
+//             } else {
+//                 stats_->forwarded++;
+//                 output_queue_->push(std::move(pkt));
+//             }
+//         }
+//     }
+    
+//     void classifyFlow(Packet& pkt, FlowEntry& flow) {
+//         // Try SNI extraction for HTTPS
+//         if (pkt.tuple.dst_port == 443 && pkt.payload_length > 5) {
+//             const uint8_t* payload = pkt.data.data() + pkt.payload_offset;
+//             auto sni = SNIExtractor::extract(payload, pkt.payload_length);
+//             if (sni) {
+//                 flow.sni = *sni;
+//                 flow.app_type = sniToAppType(*sni);
+//                 flow.classified = true;
+//                 return;
+//             }
+//         }
+        
+//         // Try HTTP Host extraction
+//         if (pkt.tuple.dst_port == 80 && pkt.payload_length > 10) {
+//             const uint8_t* payload = pkt.data.data() + pkt.payload_offset;
+//             auto host = HTTPHostExtractor::extract(payload, pkt.payload_length);
+//             if (host) {
+//                 flow.sni = *host;
+//                 flow.app_type = sniToAppType(*host);
+//                 flow.classified = true;
+//                 return;
+//             }
+//         }
+        
+//         // DNS
+//         if (pkt.tuple.dst_port == 53 || pkt.tuple.src_port == 53) {
+//             flow.app_type = AppType::DNS;
+//             flow.classified = true;
+//             return;
+//         }
+        
+//         // Port-based fallback (but don't mark as classified - might get SNI later)
+//         if (pkt.tuple.dst_port == 443) {
+//             flow.app_type = AppType::HTTPS;
+//         } else if (pkt.tuple.dst_port == 80) {
+//             flow.app_type = AppType::HTTP;
+//         }
+//     }
+// };
 // =============================================================================
-// Fast Path Processor (one per FP thread)
+// FastPath Processor (one per FP thread) - Integrated with Python AI Gateway
 // =============================================================================
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <sstream>
+
 class FastPath {
 public:
     FastPath(int id, Rules* rules, Stats* stats, TSQueue<Packet>* output_queue)
-        : id_(id), rules_(rules), stats_(stats), output_queue_(output_queue) {}
+        : id_(id), rules_(rules), stats_(stats), output_queue_(output_queue) {
+        
+        // Initialize local UDP socket variables for Winsock
+        WSADATA wsaData;
+        WSAStartup(MAKEWORD(2, 2), &wsaData);
+        
+        sock_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        
+        memset(&server_addr_, 0, sizeof(server_addr_));
+        server_addr_.sin_family = AF_INET;
+        server_addr_.sin_port = htons(9999); // Python Live Server Port
+        InetPtonA(AF_INET, "127.0.0.1", &server_addr_.sin_addr);
+    }
+    
+    ~FastPath() {
+        closesocket(sock_);
+    }
     
     void start() {
         running_ = true;
@@ -205,7 +339,6 @@ public:
     }
     
     TSQueue<Packet>& queue() { return input_queue_; }
-    
     uint64_t processed() const { return processed_; }
 
 private:
@@ -220,6 +353,15 @@ private:
     std::thread thread_;
     std::atomic<uint64_t> processed_{0};
     
+    // Socket descriptors
+    SOCKET sock_;
+    sockaddr_in server_addr_;
+    
+    // Sends standard string representations to Python via UDP
+    void sendToPythonGateway(const std::string& msg) {
+        sendto(sock_, msg.c_str(), msg.length(), 0, (struct sockaddr*)&server_addr_, sizeof(server_addr_));
+    }
+
     void run() {
         while (running_) {
             auto pkt_opt = input_queue_.pop(100);
@@ -228,7 +370,7 @@ private:
             processed_++;
             Packet& pkt = *pkt_opt;
             
-            // Get or create flow
+            // Get or create flow context
             FlowEntry& flow = flows_[pkt.tuple];
             if (flow.packets == 0) {
                 flow.tuple = pkt.tuple;
@@ -236,12 +378,27 @@ private:
             flow.packets++;
             flow.bytes += pkt.data.size();
             
-            // Try to classify if not done yet
+            // 1. Run traditional payload extraction first
             if (!flow.classified) {
                 classifyFlow(pkt, flow);
             }
             
-            // Check blocking
+            // 2. Stream the 8 features out to the Python Deep Learning model for evaluation
+            // Match the exact ordered structure expected by scaler:
+            // ['src port', 'dst port', 'protocol', 'tot fwd pkts', 'tot bwd pkts', 'fwd pkt len max', 'bwd pkt len max', 'fwd seg size min']
+            std::stringstream ss;
+            ss << pkt.tuple.src_port << ","
+               << pkt.tuple.dst_port << ","
+               << (int)pkt.tuple.protocol << ","
+               << flow.packets << ","  // proxy for tot fwd pkts in our asymmetric tracking loop
+               << (flow.packets > 1 ? 1 : 0) << "," // proxy for tot bwd pkts
+               << pkt.data.size() << "," // proxy for max length constraints
+               << pkt.data.size() << ","
+               << (pkt.payload_length > 0 ? pkt.payload_length : 0);
+            
+            sendToPythonGateway(ss.str());
+            
+            // Check original rules
             if (!flow.blocked) {
                 flow.blocked = rules_->isBlocked(pkt.tuple.src_ip, flow.app_type, flow.sni);
             }
@@ -260,7 +417,6 @@ private:
     }
     
     void classifyFlow(Packet& pkt, FlowEntry& flow) {
-        // Try SNI extraction for HTTPS
         if (pkt.tuple.dst_port == 443 && pkt.payload_length > 5) {
             const uint8_t* payload = pkt.data.data() + pkt.payload_offset;
             auto sni = SNIExtractor::extract(payload, pkt.payload_length);
@@ -272,7 +428,6 @@ private:
             }
         }
         
-        // Try HTTP Host extraction
         if (pkt.tuple.dst_port == 80 && pkt.payload_length > 10) {
             const uint8_t* payload = pkt.data.data() + pkt.payload_offset;
             auto host = HTTPHostExtractor::extract(payload, pkt.payload_length);
@@ -284,14 +439,12 @@ private:
             }
         }
         
-        // DNS
         if (pkt.tuple.dst_port == 53 || pkt.tuple.src_port == 53) {
             flow.app_type = AppType::DNS;
             flow.classified = true;
             return;
         }
         
-        // Port-based fallback (but don't mark as classified - might get SNI later)
         if (pkt.tuple.dst_port == 443) {
             flow.app_type = AppType::HTTPS;
         } else if (pkt.tuple.dst_port == 80) {

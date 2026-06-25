@@ -1,0 +1,18 @@
+# Virtual Environment
+env/
+venv/
+__pycache__/
+*.pyc
+
+# Compiled C++ Binaries & Workspaces
+*.exe
+dpi_engine
+.vscode/
+
+# Large Packet Captures & Datasets
+*.pcap
+*.npy
+*.h5
+
+dataset.csv
+*.kerasgit add .
